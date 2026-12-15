@@ -1,0 +1,9 @@
+# Ablation: no twist augmentation (noise only).
+LAMBDA_ISO: 1.0
+LAMBDA_VOL: 0.5
+PALR_K: 6
+PALR_TAU: 0.2
+PALR_SIGMA: 0.25
+PALR_TWIST: 0.0
+PALR_N_POSES: 1
+PALR_START: 300

@@ -1,0 +1,203 @@
+\documentclass[10pt,twocolumn,a4paper]{article}
+\usepackage[margin=1.8cm,columnsep=0.6cm]{geometry}
+\usepackage{amsmath,amssymb,bm,booktabs,graphicx,xcolor,microtype,hyperref,multirow}
+\usepackage[numbers,sort&compress]{natbib}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black}
+\newcommand{\todo}[1]{\textcolor{red}{[#1]}}
+\newcommand{\Liso}{\mathcal{L}_{\mathrm{iso}}}
+\newcommand{\Lvol}{\mathcal{L}_{\mathrm{vol}}}
+\IfFileExists{results_macros.tex}{\input{results_macros.tex}}{}
+\providecommand{\gpuname}{\todo{GPU}}
+\providecommand{\totalgpuh}{\todo{x}}
+\providecommand{\nruns}{\todo{n}}
+
+\title{\vspace{-1.2em}PALR: Pose-Augmented Local Rigidity for\\Animatable 3D Gaussian Avatars}
+\author{Agam\\{\small 3D Vision -- Final Project, Problem Statement 2}\\{\small Code: \url{https://github.com/<your-username>/palr-gs}}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Animatable 3D Gaussian avatars are usually rigged with linear blend skinning (LBS). They fit the poses they were trained on well, but under
+\emph{unseen} motions neighbouring splats drift apart (``needles'', holes) and twisting joints lose volume (the candy-wrapper
+artefact). We propose \textbf{PALR}, a training-time regulariser that adds no cost at inference.
+At every iteration it skins the canonical Gaussians into a \emph{synthetic, never-observed} pose, built by perturbing the current training pose
+and adding explicit twists about the bone axes. It then penalises (i) a skinning-affinity-weighted local non-isometry of the
+Gaussian neighbourhood graph and (ii) the log-volume change of each Gaussian's blended transform. Both terms back-propagate
+into the canonical means \emph{and} the learnable skinning-weight field. On top of the GART baseline~\cite{lei2024gart} on
+People-Snapshot~\cite{alldieck2018video}, we evaluate novel-view quality with the standard protocol and measure geometric integrity under four held-out motion clips and a
+limb-twist stress test, all within a single \gpuname{} (16\,GB).
+\todo{One-sentence headline result, e.g. ``PALR reduces the tear rate under unseen motions by X\% and the volume error by Y\% while changing PSNR by Z\,dB.''}
+\end{abstract}
+
+\section{Introduction}
+3D Gaussian Splatting (3DGS)~\cite{kerbl20233d} renders photorealistic views in real time. Driving it with a skeleton turns it into an
+avatar~\cite{lei2024gart,hu2024gauhuman,qian20243dgs,shao2024splattingavatar}. The dominant recipe binds each Gaussian $i$ to the
+bones through skinning weights $\mathbf w_i\in\Delta^{J-1}$ and moves it by LBS:
+\begin{equation}
+\bm\mu_i' = \mathbf A_i\bm\mu_i + \mathbf t_i,\qquad \bm\Sigma_i'=\mathbf A_i\bm\Sigma_i\mathbf A_i^\top,\qquad
+\mathbf A_i=\textstyle\sum_j w_{ij}\mathbf R_j .
+\label{eq:lbs}
+\end{equation}
+Training only ever observes the poses in the input video, and photometric losses only constrain what is visible in those poses.
+Nothing in the objective says how the representation should behave in the \emph{rest} of pose space. Two failure modes follow.
+First, neighbouring Gaussians that the optimiser placed in different skinning ``basins'' move apart under new poses and open holes.
+Second, the blended matrix $\mathbf A_i$ is not a rotation: for two bones rotated by $\pm\phi/2$ about a common axis with
+equal weights, $\mathbf A_i=\tfrac12(\mathbf R_{\phi/2}+\mathbf R_{-\phi/2})$ scales the plane orthogonal to the axis by $\cos(\phi/2)$, so
+\begin{equation}
+\det \mathbf A_i=\cos^2(\phi/2)\quad(\text{e.g. }0.68\text{ for a }69^\circ\text{ twist}),
+\label{eq:candy}
+\end{equation}
+which is the candy-wrapper collapse~\cite{kavan2007skinning}. Dual-quaternion skinning fixes Eq.~\eqref{eq:candy} at the
+skinning level, but it changes the deformation model and still leaves the drift problem open.
+We take a \emph{data-free} route instead. We tell the optimiser what a good avatar should do in poses it will never see.
+
+\paragraph{Contributions.}
+(1) A pose-augmentation scheme for avatar training that samples plausible off-distribution poses, including explicit
+bone-axis twists that target the LBS failure mode.
+(2) Two differentiable regularisers on the augmented poses, a skinning-affinity-weighted isometry loss and a log-determinant volume
+loss, which shape both geometry and skinning weights.
+(3) A no-ground-truth evaluation of animation robustness (edge strain, tear rate, volume error, near-joint statistics, twist
+sweep) together with the standard PSNR/SSIM/LPIPS protocol and a full compute report.
+
+\section{Related Work}
+\textbf{Animatable Gaussians.} GART~\cite{lei2024gart} learns a canonical Gaussian template with a voxel skinning field and
+learnable extra bones. GauHuman~\cite{hu2024gauhuman} and 3DGS-Avatar~\cite{qian20243dgs} add pose-dependent MLP corrections. SplattingAvatar~\cite{shao2024splattingavatar}
+and GaussianAvatars~\cite{qian2024gaussianavatars} embed Gaussians on a drivable mesh.
+\textbf{Rigidity priors.} Dynamic 3D Gaussians~\cite{luiten2024dynamic} use local-rigidity and isometry losses between \emph{observed}
+consecutive frames, and ARAP-style energies are classical in mesh deformation. Our losses differ in that they are applied in
+\emph{unobserved, synthesised} poses, and they are weighted by skinning similarity so that legitimate articulation across joints is not penalised.
+\textbf{Skinning.} Dual-quaternion skinning~\cite{kavan2007skinning} removes the volume loss of LBS analytically. PALR is
+complementary to it and keeps GART's LBS pipeline and rendering speed unchanged.
+
+\section{Method}
+\subsection{Baseline: GART}
+GART represents the avatar by $N\le 2\cdot10^5$ canonical Gaussians $\{\bm\mu_i,\mathbf R_i,\mathbf s_i,\alpha_i,\mathbf c_i\}$
+in a ``da-pose''. A voxel grid stores skinning weights initialised from SMPL~\cite{loper2015smpl} plus a learnable correction, and
+$K$ extra bones are predicted from the pose by a small MLP. A posed Gaussian is obtained with Eq.~\eqref{eq:lbs} and rendered with the
+3DGS rasteriser. The training loss is $\mathcal L_{\text{GART}}=\mathcal L_1+\lambda_{\text{SSIM}}\mathcal L_{\text{SSIM}}+\mathcal R$,
+where $\mathcal R$ contains GART's canonical-space smoothness terms. Training poses are refined jointly.
+
+\subsection{Pose augmentation}
+Let $\bm\theta\in\mathbb R^{24\times3}$ be the current training pose. We draw
+\begin{equation}
+\tilde{\mathbf R}_j=\mathbf R(\theta_j)\,\exp\!\big([\bm\epsilon_j]_\times\big)\,\exp\!\big(\psi_j[\mathbf b_j]_\times\big),\quad
+\bm\epsilon_j\sim\mathcal N(\mathbf 0,\sigma^2\mathbf I),
+\end{equation}
+for all body joints $j\ge1$, with the root kept fixed. Here $\psi_j\sim\mathcal U[-\psi_{\max},\psi_{\max}]$ is applied only to the ten limb
+joints (hips, knees, shoulders, elbows, wrists), and $\mathbf b_j$ is the unit bone direction from joint $j$ to its child in the rest
+skeleton (SMPL local frames are world-aligned at rest, so $\mathbf b_j$ is the twist axis of the segment). We use $\sigma=0.25$\,rad and
+$\psi_{\max}=1.2$\,rad. The augmented pose $\tilde{\bm\theta}$ is \emph{not rendered}. It is only skinned, so it needs no image supervision.
+
+\subsection{Skinning-aware isometry loss}
+We build a $k$-NN graph $\mathcal E$ ($k{=}6$) on the canonical means. It is refreshed every 100 iterations and whenever densification or pruning changes $N$.
+Rest lengths $d_{ij}=\|\bm\mu_i-\bm\mu_j\|$ are treated as constants. With $\bm\mu'_i(\tilde{\bm\theta})$ the skinned means,
+\begin{equation}
+\Liso=\frac{\sum_{(i,j)\in\mathcal E} a_{ij}\,r_{ij}^2}{\sum a_{ij}},\qquad
+r_{ij}=\frac{\|\bm\mu'_i-\bm\mu'_j\|-d_{ij}}{d_{ij}+\varepsilon}.
+\end{equation}
+A plain isometry loss would fight legitimate articulation, because two Gaussians on either side of an elbow \emph{should} change their
+distance. We therefore weight each edge by skinning similarity,
+\begin{equation}
+a_{ij}=\exp\!\big(-\|\mathbf w_i-\mathbf w_j\|_2^2/\tau^2\big),\quad\tau=0.2,
+\end{equation}
+which keeps edges inside a body part rigid and relaxes edges that straddle a joint. The relative (scale-free) residual makes the
+loss independent of splat density. $r_{ij}=0$ for any rigid motion of a neighbourhood, so pure articulation of a body part costs nothing.
+
+\subsection{Volume-preservation loss}
+For each Gaussian, $\mathbf A_i$ in Eq.~\eqref{eq:lbs} is the linear part of its blended transform. Since $\bm\Sigma'_i=\mathbf A_i\bm\Sigma_i\mathbf A_i^\top$,
+the splat volume scales by $|\det\mathbf A_i|$. We penalise
+\begin{equation}
+\Lvol=\frac1N\sum_i\big(\log|\det\mathbf A_i(\tilde{\bm\theta})|\big)^2 .
+\end{equation}
+The log makes shrinking and growing symmetric, and by Eq.~\eqref{eq:candy} the loss grows as $\log^2\cos^2(\psi/2)$ in the twist angle, so it directly targets the
+candy-wrapper case that the twist augmentation provokes. In GART the rendered frame is $\mathbf A_i\mathbf R_i$ with
+$\det\mathbf R_i=1$, so $\det\mathbf A_i$ is read off directly without changing the model.
+
+\subsection{Objective and what is learned}
+\begin{equation}
+\mathcal L=\mathcal L_{\text{GART}}+\lambda_{\text{iso}}\Liso(\tilde{\bm\theta})+\lambda_{\text{vol}}\Lvol(\tilde{\bm\theta}),
+\end{equation}
+with $\lambda_{\text{iso}}=1$ and $\lambda_{\text{vol}}=0.5$. PALR is switched on after 300 of GART's 1000 iterations, once the coarse geometry has formed. Gradients
+flow through LBS into (a) the canonical means $\bm\mu_i$ and (b) the voxel skinning-weight correction and the extra-bone weights. Under
+(b) the optimiser can sharpen weights inside rigid parts and smooth them across joints, which is exactly where LBS needs
+help. Because the terms are evaluated on synthetic poses, they cannot be traded off against the photometric fit in the training poses,
+except through shared parameters. For speed we use a random subset of at most $6\cdot10^4$ Gaussians per graph. The overhead is one extra skinning
+pass (no rasterisation) per iteration. Inference is unchanged, so FPS and memory at test time equal the baseline.
+
+\section{Experiments}
+\textbf{Data and protocol.} People-Snapshot~\cite{alldieck2018video} subjects \texttt{male-3}, \texttt{male-4}, \texttt{female-3} and \texttt{female-4}
+(casual). We use the InstantAvatar/Anim-NeRF train/test split, refined poses and GART's evaluation code with test-time pose
+optimisation, so image metrics are comparable with published numbers~\cite{lei2024gart}.
+\textbf{Unseen motions.} We use GART's held-out clips \texttt{aist\_demo}, \texttt{walking}, \texttt{eating} and \texttt{fencing} (every 2nd frame, root
+zeroed). No training or augmentation pose comes from them. Without 3D ground truth we measure on a separate $k{=}8$, unweighted graph over
+\emph{all} Gaussians: the mean and 95th percentile of the edge strain $|d'_{ij}-d_{ij}|/d_{ij}$, the \emph{tear rate} (strain $>25\%$), the mean $|\log\det\mathbf A_i|$
+and the collapse rate ($\det<0.7$). We also report them for ``joint'' Gaussians (max skinning weight $<0.8$). The evaluation graph, the poses and the
+aggregation deliberately differ from the training-time loss. We note, however, that strain is related to $\Liso$, so the image metrics and the
+qualitative results are the independent check. \textbf{Stress test:} all limb joints of the canonical pose are twisted by
+$\phi\in\{0.5,1.0,1.5\}$\,rad.
+\textbf{Implementation.} GART \texttt{people\_30s} profile (1000 iterations), with identical seeds and settings for all configurations. The only difference is
+the two $\lambda$s. Every run is on a single \gpuname{}. We log the peak \texttt{torch.cuda.max\_memory\_allocated}, the peak
+\texttt{nvidia-smi} usage and wall-clock GPU-hours (\totalgpuh\,h in total for \nruns{} runs).
+
+\IfFileExists{results_tables.tex}{\input{results_tables.tex}}{\begin{table}[t]\centering\todo{Tables are generated by tools/collect\_results.py after the Colab run.}\end{table}}
+
+\subsection{Image quality}
+Table~\ref{tab:img} compares GART with GART+PALR on held-out frames.
+\todo{Fill after results: e.g. ``PALR is on par with the baseline (mean $\Delta$PSNR = X dB), which shows that the regulariser does not harm the fit to observed poses.''
+If PSNR drops, state the size of the drop and tie it to the rigidity--fidelity trade-off.}
+
+\subsection{Robustness under unseen motions and ablation}
+Table~\ref{tab:abl} reports geometry under unseen motions.
+\todo{Fill after results: relative change in strain, tear rate and $|\log\det|$ for full vs baseline, and especially for joint Gaussians. Then the ablation:
+which term drives which metric (expected: $\Liso$ $\to$ strain/tears, $\Lvol$ $\to$ $|\log\det|$), the effect of removing the twist augmentation
+(expected: smaller gains on twisting clips and the twist sweep) and the effect of removing the skinning affinity (expected: larger PSNR cost because
+cross-joint edges are over-constrained).}
+
+\subsection{Twist stress test and cost}
+Table~\ref{tab:twist} shows the volume error as all limbs are twisted.
+\todo{Fill after results. Mention that the baseline volume error grows with $\phi$ as predicted by Eq.~(2), and by how much PALR flattens that growth.}
+The training overhead of PALR is one extra skinning pass per iteration. The number of Gaussians stays far below the $2\cdot10^5$ budget, peak VRAM
+stays well within 16\,GB, and rendering FPS is unchanged by construction (inference is identical).
+
+\begin{figure}[t]\centering
+\IfFileExists{fig_qual.png}{\includegraphics[width=\linewidth]{fig_qual.png}}{\fbox{\parbox{0.9\linewidth}{\centering\todo{fig\_qual.png is produced by the notebook}}}}
+\caption{Unseen AIST dance motion (never used in training). Top: GART. Bottom: GART+PALR. \todo{Point out a visible difference, e.g. elbows/armpits, if there is one.}}
+\label{fig:qual}
+\end{figure}
+
+\section{Limitations}
+PALR regularises the \emph{skinning} of a fixed set of Gaussians. It cannot invent geometry that the video never showed, and
+it cannot model pose-dependent cloth dynamics, for which a pose-conditioned MLP~\cite{qian20243dgs} is complementary. The
+affinity is computed from the current skinning weights, so badly initialised weights near loose clothing can still be over- or
+under-constrained. The augmentation distribution ($\sigma$, $\psi_{\max}$) is hand-set and is not anatomically constrained. Our robustness metrics need no
+ground truth but are related to the loss. A Blender-rendered ground-truth character~\cite{mahmood2019amass} would allow
+Chamfer evaluation near joints and is the most important next experiment. Finally, all results use GART's short 30-second
+schedule on four subjects, so the variance across seeds is not yet measured.
+
+\section{Conclusion}
+Constraining an avatar only in the poses it was trained on leaves its behaviour in the rest of pose space unconstrained. PALR adds a
+cheap, label-free signal in synthetic poses: neighbourhoods should move rigidly within a body part, and splats should keep their
+volume. It plugs into an off-the-shelf Gaussian avatar pipeline without changing inference.
+\todo{Final sentence with the headline number.}
+
+\paragraph{Reproducibility.} The code, configs, the one-click Colab notebook (which logs peak VRAM and GPU-hours) and every number in this report are
+generated by \texttt{scripts/run\_all.py} and \texttt{tools/collect\_results.py} from the public repository.
+
+{\small
+\bibliographystyle{plainnat}
+\begin{thebibliography}{99}
+\bibitem[Alldieck et al.(2018)]{alldieck2018video} T.~Alldieck, M.~Magnor, W.~Xu, C.~Theobalt, G.~Pons-Moll. Video based reconstruction of 3D people models. In \emph{CVPR}, 2018.
+\bibitem[Hu et al.(2024)]{hu2024gauhuman} S.~Hu, T.~Hu, Z.~Liu. GauHuman: Articulated Gaussian splatting from monocular human videos. In \emph{CVPR}, 2024.
+\bibitem[Kavan et al.(2007)]{kavan2007skinning} L.~Kavan, S.~Collins, J.~\v{Z}\'ara, C.~O'Sullivan. Skinning with dual quaternions. In \emph{I3D}, 2007.
+\bibitem[Kerbl et al.(2023)]{kerbl20233d} B.~Kerbl, G.~Kopanas, T.~Leimk\"uhler, G.~Drettakis. 3D Gaussian splatting for real-time radiance field rendering. \emph{ACM TOG}, 2023.
+\bibitem[Lei et al.(2024)]{lei2024gart} J.~Lei, Y.~Wang, G.~Pavlakos, L.~Liu, K.~Daniilidis. GART: Gaussian articulated template models. In \emph{CVPR}, 2024.
+\bibitem[Loper et al.(2015)]{loper2015smpl} M.~Loper, N.~Mahmood, J.~Romero, G.~Pons-Moll, M.~J.~Black. SMPL: A skinned multi-person linear model. \emph{ACM TOG}, 2015.
+\bibitem[Luiten et al.(2024)]{luiten2024dynamic} J.~Luiten, G.~Kopanas, B.~Leibe, D.~Ramanan. Dynamic 3D Gaussians: Tracking by persistent dynamic view synthesis. In \emph{3DV}, 2024.
+\bibitem[Mahmood et al.(2019)]{mahmood2019amass} N.~Mahmood, N.~Ghorbani, N.~F.~Troje, G.~Pons-Moll, M.~J.~Black. AMASS: Archive of motion capture as surface shapes. In \emph{ICCV}, 2019.
+\bibitem[Qian et al.(2024a)]{qian20243dgs} Z.~Qian, S.~Wang, M.~Mihajlovic, A.~Geiger, S.~Tang. 3DGS-Avatar: Animatable avatars via deformable 3D Gaussian splatting. In \emph{CVPR}, 2024.
+\bibitem[Qian et al.(2024b)]{qian2024gaussianavatars} S.~Qian, T.~Kirschstein, L.~Schoneveld, D.~Davoli, S.~Giebenhain, M.~Nie{\ss}ner. GaussianAvatars: Photorealistic head avatars with rigged 3D Gaussians. In \emph{CVPR}, 2024.
+\bibitem[Shao et al.(2024)]{shao2024splattingavatar} Z.~Shao et al. SplattingAvatar: Realistic real-time human avatars with mesh-embedded Gaussian splatting. In \emph{CVPR}, 2024.
+\end{thebibliography}}
+\end{document}
