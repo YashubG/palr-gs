@@ -18,6 +18,7 @@ learns weights and positions that stay rigid and keep their volume under motions
 `LAMBDA_ISO = LAMBDA_VOL = 0`, PALR is exactly GART, and a unit test checks this.
 
 ## Quick start (Colab or Kaggle, one GPU with 16 GB or less)
+**Colab:** (https://drive.google.com/file/d/1Wtbkygso5c1rLwFhz4Y30HbMiVsKq4LO/view?usp=sharing)
 1. Put `SMPL_python_v.1.0.0.zip` (or `v1.1.0`), the People-Snapshot data and `palr-gs.zip` in `MyDrive/palr_inputs/`.
 2. Open `palr_colab.ipynb` in Colab, choose a GPU runtime and select **Run all**.
 3. The last cell prints a RESULTS BLOCK and writes `results/summary.csv`, `report/results_tables.tex` and `report/fig_qual.png`.
